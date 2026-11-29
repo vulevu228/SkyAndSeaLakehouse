@@ -1,17 +1,24 @@
 r"""Build the gold AIS tables from silver and print the headline numbers.
-Run:  .venv\Scripts\python scripts\run_gold_ais.py"""
+Run:  .venv\Scripts\python scripts\run_gold_ais.py [--incremental]
+
+--incremental: port calls are only recomputed for each ship's tail (update_port_calls), when the
+state file says the old gold was built with the same settings and silver only GREW at the end.
+Anything else (first run, other merge gap, a day inserted in the middle) = full build."""
+import json
+import sys
 import time
+from datetime import datetime
 
 import polars as pl
 
 from skysea.console import setup
-from skysea.config import (GOLD_AIS_ETA_ACCURACY, GOLD_AIS_FLEET_HOURLY, GOLD_AIS_PORT_CALLS,
+from skysea.config import (GOLD, GOLD_AIS_ETA_ACCURACY, GOLD_AIS_FLEET_HOURLY, GOLD_AIS_PORT_CALLS,
                            GOLD_AIS_PORT_TRAFFIC, GOLD_PORTS, LANDING_UNLOCODE, SILVER_AIS_POSITIONS,
                            SILVER_AIS_SHIPS, SILVER_AIS_VOYAGES)
 from skysea.gold.ais import (MERGE_GAP_HOURS, N_BUCKETS, STOP_COLS, bucket, build_eta_accuracy,
                              build_fleet_hourly, build_port_calls, build_port_traffic, build_ports,
-                             collection_gaps, port_cells, port_weights)
-from skysea.io import scan, write_file
+                             collection_gaps, port_cells, port_weights, update_port_calls)
+from skysea.io import loaded_days, scan, write_file
 
 setup()
 
@@ -39,16 +46,46 @@ data_start, data_end = positions.select(pl.col("window_start").min().alias("firs
 gaps = collection_gaps(positions.select(pl.col("window_start").unique()).collect(engine="streaming")["window_start"])
 print(f"  merge gap {MERGE_GAP_HOURS:g} h; collection gaps > 2 h: "
       + ("; ".join(f"{a:%Y-%m-%d %H:%M} -> {b:%Y-%m-%d %H:%M}" for a, b in gaps) or "none"))
-parts = []
-for i in range(N_BUCKETS):
-    part = positions.select(STOP_COLS).filter(bucket(i)).collect(engine="streaming")
-    parts.append(build_port_calls(part, cells, ships, data_start, data_end, gaps))
-    print(f"    bucket {i + 1}/{N_BUCKETS}: {part.height:>10,} positions -> {parts[-1].height:>7,} calls")
-calls = write(pl.concat(parts).sort("mmsi", "arrival"), GOLD_AIS_PORT_CALLS)
+STATE = GOLD / "_state" / "port_calls.json"
+days = sorted(loaded_days(SILVER_AIS_POSITIONS))
+settings = {"merge_gap_hours": MERGE_GAP_HOURS, "numbering": "dense-v1"}
+state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else None
+
+
+def incremental_ok() -> tuple[bool, str]:
+    if "--incremental" not in sys.argv:
+        return False, "full build requested"
+    if state is None or not GOLD_AIS_PORT_CALLS.exists():
+        return False, "no state file yet"
+    if state["settings"] != settings:
+        return False, f"settings changed {state['settings']} -> {settings}"
+    if days[:len(state["silver_days"])] != state["silver_days"]:
+        return False, "silver changed before the old end (day added in the middle or removed)"
+    return True, f"{len(days) - len(state['silver_days'])} new silver day(s)"
+
+
+inc, why = incremental_ok()
+print(f"  port calls: {'INCREMENTAL' if inc else 'FULL'} ({why})")
+if inc:
+    calls = update_port_calls(pl.read_parquet(GOLD_AIS_PORT_CALLS), positions, cells, ships,
+                              datetime.fromisoformat(state["data_end"]), data_start, data_end, gaps)
+else:
+    parts = []
+    for i in range(N_BUCKETS):
+        part = positions.select(STOP_COLS).filter(bucket(i)).collect(engine="streaming")
+        parts.append(build_port_calls(part, cells, ships, data_start, data_end, gaps))
+        print(f"    bucket {i + 1}/{N_BUCKETS}: {part.height:>10,} positions -> {parts[-1].height:>7,} calls")
+    calls = pl.concat(parts).sort("mmsi", "arrival")
+calls = write(calls, GOLD_AIS_PORT_CALLS)
+# Written AFTER the gold file. A crash in between leaves an older data_end: still correct, the next
+# run just recomputes a longer tail (everything from that older end on is rebuilt anyway).
+STATE.parent.mkdir(parents=True, exist_ok=True)
+STATE.write_text(json.dumps({"settings": settings, "silver_days": days, "data_end": data_end.isoformat(),
+                             "mode": "incremental" if inc else "full"}, indent=1), encoding="utf-8")
 print(f"  (port calls took {time.time() - t0:.0f}s)")
 traffic = write(build_port_traffic(calls), GOLD_AIS_PORT_TRAFFIC)
 eta = write(build_eta_accuracy(reports, calls, ports), GOLD_AIS_ETA_ACCURACY)
-fleet = write(build_fleet_hourly(positions, ships).collect(engine="streaming"), GOLD_AIS_FLEET_HOURLY)
+fleet = write(build_fleet_hourly(positions, ships), GOLD_AIS_FLEET_HOURLY)
 
 print("\nport calls: at a port or not / seagoing (valid IMO) or not")
 print(calls.group_by(pl.col("locode").is_not_null().alias("at_port"), "is_seagoing").agg(

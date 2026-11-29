@@ -24,7 +24,7 @@ MAX_GAP_MINUTES = 30       # a stop continues across up to 30 min of missing fix
 MIN_STOP_MINUTES = 60      # shorter calls (traffic, locks, pilot pick-up) are not port calls
 PORT_RADIUS_KM = 20        # stop centroid must be this close to a port's LOCODE point
 GRID_DEG = 0.5             # grid cell size for the spatial join (0.5 deg lat ~ 55 km > PORT_RADIUS_KM)
-N_BUCKETS = 8              # port calls are built for 1/8 of the ships at a time (see bucket())
+N_BUCKETS = 32             # port calls are built for 1/32 of the ships at a time (see bucket()); 8 used ~10 GB RAM
 
 STOP_COLS = ["mmsi", "mmsi_kind", "is_position_jump", "window_start", "sog_knots",
              "nav_status", "nav_status_label", "latitude", "longitude"]
@@ -119,7 +119,8 @@ def find_stops(positions: pl.DataFrame, data_start=None, data_end=None, gaps=Non
             pl.col("latitude").mean().alias("lat"),
             pl.col("longitude").mean().alias("lon"),
             pl.len().alias("n_fixes"),
-            pl.col("nav_status_label").drop_nulls().mode().first().alias("nav_status_label"),
+            # mode() of a tie returns the values in random order: sort = same pick on every run
+            pl.col("nav_status_label").drop_nulls().mode().sort().first().alias("nav_status_label"),
         )
         # A stop that touches the first/last window may have started earlier or ended later
         # than we can see: keep it, but say so (its duration is a lower bound). Same for a stop
@@ -167,17 +168,28 @@ def nearest_port(stops: pl.DataFrame, cells: pl.DataFrame) -> pl.DataFrame:
     Among ports in range, the one most ships name as destination wins (port AREA: a stop in
     Botlek counts for Rotterdam); distance only breaks ties. cells = port_cells(ports with dest_ships).
     """
-    matched = (
-        stops.select("mmsi", "island_id", "lat", "lon", *grid_cell(pl.col("lat"), pl.col("lon")))
-        .join(cells, on=["cy", "cx"])
+    # Lazy + streaming: in dense port areas (Dutch coast) one cell holds hundreds of ports, so the
+    # join makes ~60 pairs per stop (28M for 1/32 of the ships = 4 GB). Streamed, each batch is
+    # filtered to <= 20 km right after the join and the pairs never exist all at once (2026-11-29:
+    # the in-memory version swapped the 16 GB PC and made port calls take 17 min).
+    pairs = (
+        stops.lazy().select("mmsi", "island_id", "lat", "lon", *grid_cell(pl.col("lat"), pl.col("lon")))
+        .join(cells.lazy().select("locode", "port_lat", "port_lon", "dest_ships", "cy", "cx"), on=["cy", "cx"])
         .with_columns(haversine_km(pl.col("lat"), pl.col("lon"), pl.col("port_lat"), pl.col("port_lon")).alias("port_km"))
         .filter(pl.col("port_km") <= PORT_RADIUS_KM)
+        .select("mmsi", "island_id", "locode", "dest_ships", "port_km")
+        .collect(engine="streaming")
+    )
+    names = cells.select("locode", "country", "port_name").unique("locode")
+    matched = (
+        pairs
         # "pick the best match per stop": sort by preference, keep the first row per key
         # (SQL: ROW_NUMBER() OVER (PARTITION BY stop ORDER BY dest_ships DESC, port_km, locode) = 1)
         # locode last = deterministic tie-break: some LOCODEs share one point (PLKRM / PLKMR), and an
         # arbitrary pick per stop would split one call into two (the Spark version left this to chance).
         .sort(["dest_ships", "port_km", "locode"], descending=[True, False, False])
         .unique(["mmsi", "island_id"], keep="first", maintain_order=True)
+        .join(names, on="locode", how="left")
         .select("mmsi", "island_id", "locode", "country", "port_name", "port_km")
     )
     # Stops with no port in range (anchorages far out, offshore platforms, open sea) are kept with NULL port.
@@ -203,22 +215,80 @@ def merge_stops(stops: pl.DataFrame) -> pl.DataFrame:
             pl.col("country").drop_nulls().first(), pl.col("port_km").min(),
             pl.col("lat").mean(), pl.col("lon").mean(),
             pl.col("n_fixes").sum(), pl.len().alias("n_stops_merged"),
-            pl.col("nav_status_label").drop_nulls().mode().first(), pl.col("is_truncated").any(),
+            pl.col("nav_status_label").drop_nulls().mode().sort().first(), pl.col("is_truncated").any(),
         )
         .with_columns(((pl.col("departure") - pl.col("arrival")).dt.total_seconds() / 3600).round(2).alias("duration_h"))
         .filter(pl.col("duration_h") * 60 >= MIN_STOP_MINUTES)
     )
 
 
-def build_port_calls(positions: pl.DataFrame, cells: pl.DataFrame, ships: pl.DataFrame,
-                     data_start=None, data_end=None, gaps=None) -> pl.DataFrame:
-    calls = merge_stops(nearest_port(find_stops(positions, data_start, data_end, gaps), cells))
+SHIP_COLS = ["ship_name", "ship_category", "length_m", "is_seagoing"]
+
+
+def add_ship_and_id(calls: pl.DataFrame, ships: pl.DataFrame) -> pl.DataFrame:
+    """Ship attributes (latest silver values) + call_id = mmsi-call_no."""
     return (
         calls.join(ships.select("mmsi", "ship_name", "ship_category", "length_m",
                                 pl.col("imo_valid").alias("is_seagoing")), on="mmsi", how="left")
         .with_columns(pl.col("is_seagoing").fill_null(False),
                       pl.concat_str("mmsi", "call_no", separator="-").alias("call_id"))
     )
+
+
+def build_port_calls(positions: pl.DataFrame, cells: pl.DataFrame, ships: pl.DataFrame,
+                     data_start=None, data_end=None, gaps=None) -> pl.DataFrame:
+    calls = merge_stops(nearest_port(find_stops(positions, data_start, data_end, gaps), cells))
+    # call_no = 1, 2, 3 ... over the KEPT calls of a ship (dense, after the MIN_STOP_MINUTES
+    # filter), so an incremental run can continue the numbering (update_port_calls).
+    calls = calls.with_columns(pl.col("arrival").rank("ordinal").over("mmsi").cast(pl.Int32).alias("call_no"))
+    return add_ship_and_id(calls, ships)
+
+
+INCREMENTAL_OVERLAP = pl.duration(days=1)  # recompute window before the old data end
+
+
+def update_port_calls(old_calls: pl.DataFrame, positions: pl.LazyFrame, cells: pl.DataFrame,
+                      ships: pl.DataFrame, old_end, data_start, data_end, gaps) -> pl.DataFrame:
+    """New days appended to silver -> same result as build_port_calls over ALL positions, but
+    only each ship's tail is recomputed. old_calls = gold built through old_end (last window).
+
+    Per ship, recompute from a restart point R, keep the old calls that arrived before R:
+      T  = old_end - 1 day (calls that ended before T cannot change: new data starts after old_end)
+      R1 = arrival of the ship's first old call that departed after T - (merge gap + 1 h): it may
+           still grow or merge with later stops
+      R2 = arrival of a stop island that runs across T (it is cut in two if we start at T)
+      R  = min(T, R1, R2). Starting at R is a clean start: R is where an island / a call began,
+           so the full build also started a new island and a new call there.
+    """
+    T = pl.lit(old_end) - INCREMENTAL_OVERLAP
+    t_val = pl.select(T).item()
+    r1 = (old_calls.filter(pl.col("departure") >= T - pl.duration(hours=MERGE_GAP_HOURS + 1))
+          .group_by("mmsi").agg(pl.col("arrival").min().alias("r")))
+    near = (positions.filter(pl.col("window_start") >= T - INCREMENTAL_OVERLAP)
+            .select(STOP_COLS).collect(engine="streaming"))
+    r2 = (find_stops(near, data_start, data_end, gaps)
+          .filter((pl.col("arrival") < T) & (pl.col("departure") >= T - pl.duration(minutes=MAX_GAP_MINUTES)))
+          .group_by("mmsi").agg(pl.col("arrival").min().alias("r")))
+    restart = pl.concat([r1, r2]).group_by("mmsi").agg(pl.col("r").min())
+    first_day = min([restart["r"].min() or t_val, t_val]).date()
+
+    tail = (positions.filter(pl.col("file_date") >= pl.lit(first_day) - pl.duration(days=1))
+            .select(STOP_COLS)
+            .join(restart.lazy(), on="mmsi", how="left")
+            .filter(pl.col("window_start") >= pl.coalesce("r", T))
+            .drop("r")
+            .collect(engine="streaming"))
+    kept = (old_calls.join(restart, on="mmsi", how="left")
+            .filter(pl.col("arrival") < pl.coalesce("r", T)).drop("r"))
+    offset = kept.group_by("mmsi").agg(pl.col("call_no").max().alias("offset"))
+    new = (build_port_calls(tail, cells, ships, data_start, data_end, gaps)
+           .drop(*SHIP_COLS, "call_id")
+           .join(offset, on="mmsi", how="left")
+           .with_columns((pl.col("call_no") + pl.col("offset").fill_null(0)).cast(pl.Int32).alias("call_no"))
+           .drop("offset"))
+    cols = [c for c in old_calls.columns if c not in SHIP_COLS and c != "call_id"]
+    out = add_ship_and_id(pl.concat([kept.select(cols), new.select(cols)]), ships)
+    return out.select(old_calls.columns).sort("mmsi", "arrival")
 
 
 def build_port_traffic(calls: pl.DataFrame) -> pl.DataFrame:
@@ -288,21 +358,27 @@ def build_eta_accuracy(reports: pl.DataFrame, calls: pl.DataFrame, ports: pl.Dat
 # ---------------------------------------------------------------------------------------------
 # fleet activity
 # ---------------------------------------------------------------------------------------------
-def build_fleet_hourly(positions: pl.LazyFrame, ships: pl.DataFrame) -> pl.LazyFrame:
+def build_fleet_hourly(positions: pl.LazyFrame, ships: pl.DataFrame, n_buckets: int = 8) -> pl.DataFrame:
     """Distinct ships per hour and category. Counting DISTINCT mmsi (not rows) because one hour
-    holds up to 12 windows per ship."""
+    holds up to 12 windows per ship.
+
+    1/8 of the ships at a time (all 54M positions in one group_by = 4.6 GB RAM, 2026-11-29):
+    distinct ships of disjoint groups add up; the windows are collected as distinct
+    (hour, category, window) rows (small) and counted at the end, so the result is exact."""
+    keys = [pl.col("window_start").dt.truncate("1h").alias("hour"), pl.col("ship_category").fill_null("unknown")]
     moving = pl.col("mmsi").filter(pl.col("sog_knots") >= STOP_KNOTS)
+    counts, windows = [], []
+    for i in range(n_buckets):
+        part = (positions.filter((pl.col("mmsi_kind") == "ship") & (pl.col("mmsi").hash(seed=42) % n_buckets == i))
+                .select("mmsi", "window_start", "sog_knots")
+                .join(ships.lazy().select("mmsi", "ship_category"), on="mmsi", how="left"))
+        counts.append(part.group_by(keys).agg(pl.col("mmsi").n_unique().alias("ships"),
+                                              moving.n_unique().alias("moving_ships")).collect(engine="streaming"))
+        windows.append(part.select(*keys, "window_start").unique().collect(engine="streaming"))
+    k = ["hour", "ship_category"]
     return (
-        positions.filter(pl.col("mmsi_kind") == "ship")
-        .select("mmsi", "window_start", "sog_knots")
-        .join(ships.lazy().select("mmsi", "ship_category"), on="mmsi", how="left")
-        .group_by(pl.col("window_start").dt.truncate("1h").alias("hour"),
-                  pl.col("ship_category").fill_null("unknown"))
-        .agg(
-            pl.col("mmsi").n_unique().alias("ships"),
-            moving.n_unique().alias("moving_ships"),
-            pl.col("window_start").n_unique().alias("windows"),
-        )
+        pl.concat(counts).group_by(k).agg(pl.col("ships").sum().cast(pl.UInt32), pl.col("moving_ships").sum().cast(pl.UInt32))
+        .join(pl.concat(windows).group_by(k).agg(pl.col("window_start").n_unique().alias("windows")), on=k)
         .with_columns(pl.lit(False).alias("is_forecast"))  # gap rows added later by the forecasting step
         .sort("hour", "ship_category")
     )

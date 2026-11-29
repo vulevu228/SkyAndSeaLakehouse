@@ -1,5 +1,7 @@
 r"""Build the gold OpenSky tables from silver and print the headline numbers.
 Run:  .venv\Scripts\python scripts\run_gold_opensky.py"""
+import os
+import shutil
 import time
 
 import polars as pl
@@ -27,25 +29,45 @@ airports = write(build_airports(str(LANDING_AIRPORTS)), GOLD_AIRPORTS)
 cells = airport_cells(airports)
 
 t0 = time.time()
-parts = []
+# Each 1/32 of the aircraft is written to its own part file and freed: keeping all parts in memory
+# and sorting them grew to 7.6 GB, the steps after it to 9 GB (2026-11-29, 16 GB PC). The final
+# file is streamed together from the parts (sorted by start within a part, not globally).
+parts_dir = GOLD_OPENSKY_FLIGHTS.with_name("opensky_flights._parts")
+shutil.rmtree(parts_dir, ignore_errors=True)
+parts_dir.mkdir(parents=True)
 for i in range(N_BUCKETS):
     part = states.select(FLIGHT_COLS).filter(bucket(i)).collect(engine="streaming")
-    parts.append(build_flights(part, cells))
-    print(f"    bucket {i + 1}/{N_BUCKETS}: {part.height:>10,} states -> {parts[-1].height:>7,} flights")
-flights = write(pl.concat(parts).sort("start"), GOLD_OPENSKY_FLIGHTS)
+    f = build_flights(part, cells).sort("start")
+    f.write_parquet(parts_dir / f"part{i:02d}.parquet")
+    print(f"    bucket {i + 1}/{N_BUCKETS}: {part.height:>10,} states -> {f.height:>7,} flights")
+    del part, f
+tmp = GOLD_OPENSKY_FLIGHTS.with_name(GOLD_OPENSKY_FLIGHTS.name + ".tmp")
+pl.scan_parquet(parts_dir / "*.parquet").sink_parquet(tmp, compression="zstd", statistics=True)
+os.replace(tmp, GOLD_OPENSKY_FLIGHTS)  # atomic, like io.write_file
+shutil.rmtree(parts_dir)
+flights = pl.scan_parquet(GOLD_OPENSKY_FLIGHTS)  # lazy: every step below reads only its columns
+n_flights = flights.select(pl.len()).collect().item()
+print(f"  {GOLD_OPENSKY_FLIGHTS.name:<34} {n_flights:>10,} rows")
 print(f"  (flights took {time.time() - t0:.0f}s)")
-traffic = write(build_airport_traffic(flights, airports), GOLD_OPENSKY_AIRPORT_TRAFFIC)
-top = write(build_altitude_top(flights, pl.read_parquet(SILVER_OPENSKY_AIRCRAFT)), GOLD_OPENSKY_ALTITUDE_TOP)
-emerg = write(build_emergencies(states, flights), GOLD_OPENSKY_EMERGENCIES)
+traffic = write(build_airport_traffic(flights.select("dep_airport", "arr_airport", "start", "end", "icao24",
+                                                     "is_jet_speed").collect(), airports), GOLD_OPENSKY_AIRPORT_TRAFFIC)
+# altitude_top only ranks flights with a confirmed max altitude: filter before the join
+top = write(build_altitude_top(flights.filter(pl.col("max_alt_confirmed").is_not_null()).select(
+    "icao24", "callsign", "origin_country", "max_alt_confirmed", "max_alt", "median_velocity", "start", "end",
+    "dep_airport", "arr_airport").collect(),
+                               pl.read_parquet(SILVER_OPENSKY_AIRCRAFT)), GOLD_OPENSKY_ALTITUDE_TOP)
+emerg = write(build_emergencies(states, flights.select("icao24", "flight_id", "start", "end", "dep_airport",
+                                                       "arr_airport").collect()), GOLD_OPENSKY_EMERGENCIES)
 gnss = write(build_gnss_anomalies(states), GOLD_OPENSKY_GNSS_ANOMALIES)
 hourly = write(build_air_hourly(states), GOLD_OPENSKY_AIR_HOURLY)
 
 print("\nflights: how did we find where they started / ended?")
 print(flights.group_by("dep_method", "arr_method").agg(
     pl.len().alias("flights"), pl.col("dep_airport").is_not_null().sum().alias("dep_found"),
-    pl.col("arr_airport").is_not_null().sum().alias("arr_found")).sort("flights", descending=True))
-both = flights.filter(pl.col("dep_airport").is_not_null() & pl.col("arr_airport").is_not_null())
-print(f"flights with both airports: {both.height:,} of {flights.height:,}")
+    pl.col("arr_airport").is_not_null().sum().alias("arr_found")).sort("flights", descending=True).collect())
+both = (flights.filter(pl.col("dep_airport").is_not_null() & pl.col("arr_airport").is_not_null())
+        .select("dep_airport", "arr_airport", "is_jet_speed").collect())
+print(f"flights with both airports: {both.height:,} of {n_flights:,}")
 
 print("\nbusiest airports by JET-SPEED ARRIVALS (receiver coverage bias: US/Europe/Japan/Australia dense)")
 print(traffic.filter("is_jet_speed").group_by("airport", "iata", "name", "country").agg(

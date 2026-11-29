@@ -9,7 +9,7 @@ from skysea.load.postgres import load_all
 
 setup()
 t0 = time.time()
-report = load_all(GOLD, REPO_ROOT / "sql" / "views.sql")
+report = load_all(GOLD, REPO_ROOT / "sql" / "views.sql", incremental="--incremental" in sys.argv)
 ok = True
 for name, parquet_rows, pg_rows, secs in report:
     flag = "OK" if parquet_rows == pg_rows else "MISMATCH"

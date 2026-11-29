@@ -191,7 +191,7 @@ def build_ships(static: pl.LazyFrame) -> pl.LazyFrame:
     latest = lambda c: pl.col(c).drop_nulls().last().alias(c)  # noqa: E731
     types = read_reference("ais_ship_types.csv").with_columns(pl.col("ship_type").cast(pl.Int32))
     return (
-        static.sort("received_at")
+        static.sort("received_at", maintain_order=True)  # ties: file order, same every run
         .group_by("mmsi")
         .agg(
             latest("ship_name"), latest("imo"), latest("call_sign"), latest("ship_type"),
@@ -237,7 +237,7 @@ def build_voyage_reports(static: pl.LazyFrame) -> pl.LazyFrame:
     return (
         static.with_columns(eta_timestamp().alias("eta"))
         .filter(pl.col("destination").is_not_null() | pl.col("eta").is_not_null())
-        .sort("received_at")
+        .sort("received_at", maintain_order=True)
         .group_by("mmsi", "destination", "eta")
         .agg(
             pl.col("received_at").min().alias("first_reported"),

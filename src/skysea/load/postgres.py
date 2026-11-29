@@ -86,13 +86,7 @@ def load_table(conn: psycopg.Connection, path: Path) -> int:
     table = f"{SCHEMA}.{name}"
     conn.execute(f"DROP TABLE IF EXISTS {table} CASCADE")  # CASCADE drops views; views.sql re-creates
     conn.execute(f"CREATE TABLE {table} ({cols})")
-    out = for_copy(df)
-    column_list = ", ".join(q(c) for c in df.columns)
-    with conn.cursor().copy(f"COPY {table} ({column_list}) FROM STDIN (FORMAT csv)") as copy:
-        for chunk in out.iter_slices(CHUNK_ROWS):
-            buf = io.BytesIO()
-            chunk.write_csv(buf, include_header=False, null_value="")
-            copy.write(buf.getvalue())
+    copy_rows(conn, table, df)
     # Keys after the data: building an index once is much faster than updating it per row.
     if "pk" in keys:
         conn.execute(f"ALTER TABLE {table} ADD PRIMARY KEY ({', '.join(q(c) for c in keys['pk'])})")
@@ -101,8 +95,48 @@ def load_table(conn: psycopg.Connection, path: Path) -> int:
     return df.height
 
 
-def load_all(gold_dir: Path, views_sql: Path) -> list[tuple[str, int, int, float]]:
-    """Load every gold table, re-create the views, analyze, and check counts against Parquet."""
+def copy_rows(conn: psycopg.Connection, table: str, df: pl.DataFrame) -> None:
+    out = for_copy(df)
+    column_list = ", ".join(q(c) for c in df.columns)
+    with conn.cursor().copy(f"COPY {table} ({column_list}) FROM STDIN (FORMAT csv)") as copy:
+        for chunk in out.iter_slices(CHUNK_ROWS):
+            buf = io.BytesIO()
+            chunk.write_csv(buf, include_header=False, null_value="")
+            copy.write(buf.getvalue())
+
+
+# Tables that are only TOPPED UP in an incremental load: (column that grows, version of the gold
+# build). Flights: 8.6M rows = 7.7 min to reload, but a flight that ended > 1 day before the old
+# end can never change (gold/opensky.py is deterministic since "det-v1"), so only the tail is swapped.
+TAIL_TABLES = {"opensky_flights": ("end", "det-v1")}
+TAIL_OVERLAP = "1 day"
+
+
+def load_tail(conn: psycopg.Connection, path: Path, col: str) -> int | None:
+    """Delete the rows with <col> in the last TAIL_OVERLAP and copy them again from Parquet.
+    None = cannot top up (no table yet / other columns / other version) -> caller does a full load."""
+    name, table = path.stem, f"{SCHEMA}.{path.stem}"
+    version = TAIL_TABLES[name][1]
+    df = pl.scan_parquet(path)
+    cols = df.collect_schema().names()
+    row = conn.execute("SELECT version FROM gold.load_state WHERE table_name = %s", [name]).fetchone()
+    pg_cols = [r[0] for r in conn.execute(
+        "SELECT column_name FROM information_schema.columns WHERE table_schema = %s AND table_name = %s"
+        " ORDER BY ordinal_position", [SCHEMA, name])]
+    if row is None or row[0] != version or pg_cols != cols:
+        return None
+    cutoff = conn.execute(f"SELECT max({q(col)}) - interval '{TAIL_OVERLAP}' FROM {table}").fetchone()[0]
+    if cutoff is None:
+        return None
+    conn.execute(f"DELETE FROM {table} WHERE {q(col)} >= %s", [cutoff])
+    tail = df.filter(pl.col(col) >= pl.lit(cutoff)).collect()
+    copy_rows(conn, table, tail)
+    return pl.scan_parquet(path).select(pl.len()).collect().item()
+
+
+def load_all(gold_dir: Path, views_sql: Path, incremental: bool = False) -> list[tuple[str, int, int, float]]:
+    """Load every gold table, re-create the views, analyze, and check counts against Parquet.
+    incremental=True: TAIL_TABLES are topped up instead of rebuilt (when their state allows it)."""
     ensure_database()
     report = []
     with connect() as conn:
@@ -110,9 +144,20 @@ def load_all(gold_dir: Path, views_sql: Path) -> list[tuple[str, int, int, float
         conn.execute(f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.load_runs (
             loaded_at timestamptz DEFAULT now(), table_name text, parquet_rows bigint,
             pg_rows bigint, seconds real)""")
+        conn.execute(f"""CREATE TABLE IF NOT EXISTS {SCHEMA}.load_state (
+            table_name text PRIMARY KEY, version text, loaded_at timestamptz DEFAULT now())""")
         for path in sorted(gold_dir.glob("*.parquet")):
             t0 = time.time()
-            n = load_table(conn, path)
+            n = None
+            if incremental and path.stem in TAIL_TABLES:
+                n = load_tail(conn, path, TAIL_TABLES[path.stem][0])
+                print(f"  gold.{path.stem}: {'tail swapped' if n is not None else 'FULL reload (no matching state)'}")
+            if n is None:
+                n = load_table(conn, path)
+            if path.stem in TAIL_TABLES:
+                conn.execute("INSERT INTO gold.load_state (table_name, version) VALUES (%s, %s) ON CONFLICT"
+                             " (table_name) DO UPDATE SET version = excluded.version, loaded_at = now()",
+                             [path.stem, TAIL_TABLES[path.stem][1]])
             pg_rows = conn.execute(f"SELECT count(*) FROM {SCHEMA}.{path.stem}").fetchone()[0]
             secs = time.time() - t0
             conn.execute(f"INSERT INTO {SCHEMA}.load_runs (table_name, parquet_rows, pg_rows, seconds)"

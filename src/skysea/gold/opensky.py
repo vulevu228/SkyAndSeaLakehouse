@@ -18,7 +18,7 @@ LOW_ALT_M = 1200          # first/last airborne fix below ~4,000 ft = climbing o
 GROUND_RADIUS_KM = 5      # on-ground fix -> airport within 5 km
 APPROACH_RADIUS_KM = 25   # low-altitude fix -> airport within 25 km (5 min at 250 km/h on approach)
 GRID_DEG = 1.0            # airport grid cells; 1 deg keeps 3x3 cells wider than 25 km up to ~75 N
-N_BUCKETS = 8
+N_BUCKETS = 32            # 1/32 of the aircraft at a time: peak ~2 GB RAM (1/8 would be ~8 GB on the 16 GB PC)
 BALLOON_MS = 100          # above 15 km nothing with wings flies slower than this: it is a balloon
 JET_MS = 100              # median ground speed >= 100 m/s (~195 kn) = airliner/jet; slower = light aircraft,
                           #   helicopters, flight schools (they made Mesa<->Phoenix the "busiest route")
@@ -119,7 +119,7 @@ def find_islands(states: pl.DataFrame, max_gap_minutes: float = MAX_GAP_MINUTES)
             .then(pl.col("alt_ok").drop_nulls().top_k(2).min()).alias("max_alt_confirmed"),
             pl.col("velocity").median().alias("median_velocity"),
             pl.col("is_altitude_jump").sum().alias("n_altitude_jumps"),
-            pl.col("callsign").drop_nulls().mode().first().alias("callsign"),
+            pl.col("callsign").drop_nulls().mode().sort().first().alias("callsign"),  # sort: ties pick the same on every run
             pl.col("origin_country").first(),
         )
         .sort("icao24", "start")
@@ -249,17 +249,25 @@ def build_gnss_anomalies(states: pl.LazyFrame) -> pl.DataFrame:
     DIFFERENT aircraft in one area on one day = GNSS jamming/spoofing, not one broken transponder.
     Caveat: a spoofed aircraft reports a FAKE position, so a cell can be the spoofer's target point."""
     bad = pl.col("is_speed_suspect") | pl.col("is_position_jump")
-    return (
-        states.filter(~pl.col("on_ground"))
+    key = ["day", "lat_cell", "lon_cell"]
+    # Per 1/8 of the aircraft, then summed: distinct aircraft in disjoint groups add up exactly.
+    # All 128M rows in one group_by peaked at 5 GB RAM (2026-11-29).
+    parts = [
+        states.filter(~pl.col("on_ground") & (pl.col("icao24").hash(seed=42) % 8 == i))
         .select(pl.col("snapshot_time").dt.date().alias("day"),
                 pl.col("latitude").floor().cast(pl.Int16).alias("lat_cell"),
                 pl.col("longitude").floor().cast(pl.Int16).alias("lon_cell"), "icao24", bad.alias("bad"))
-        .group_by("day", "lat_cell", "lon_cell")
+        .group_by(key)
         .agg(pl.col("icao24").n_unique().alias("aircraft"), pl.col("icao24").filter("bad").n_unique().alias("anomalous_aircraft"))
+        .collect(engine="streaming")
+        for i in range(8)
+    ]
+    return (
+        pl.concat(parts).group_by(key).agg(pl.col("aircraft").sum().cast(pl.UInt32),
+                                           pl.col("anomalous_aircraft").sum().cast(pl.UInt32))
         .filter(pl.col("anomalous_aircraft") >= ANOMALY_MIN_AIRCRAFT)
         .with_columns((pl.col("anomalous_aircraft") / pl.col("aircraft")).round(3).alias("share"))
-        .collect(engine="streaming")
-        .sort("day", "anomalous_aircraft", descending=[False, True])
+        .sort(["day", "anomalous_aircraft", "lat_cell", "lon_cell"], descending=[False, True, False, False])
     )
 
 

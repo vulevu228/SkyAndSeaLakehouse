@@ -135,7 +135,7 @@ def build_aircraft(states: pl.LazyFrame) -> pl.LazyFrame:
     return (
         states.select("icao24", "callsign", "origin_country", "snapshot_time", "on_ground", "is_test_transponder",
                       "is_altitude_suspect", "is_altitude_jump")
-        .sort("snapshot_time")
+        .sort("snapshot_time", maintain_order=True)  # ties: keep file order = same pick every run
         .group_by("icao24")
         .agg(
             pl.col("callsign").drop_nulls().last().alias("last_callsign"),
