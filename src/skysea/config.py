@@ -16,9 +16,13 @@ REFERENCE_DIR = REPO_ROOT / "reference"
 
 ROOT = Path(os.environ.get("SKYSEA_ROOT", Path.home() / "Data" / "SkyAndSea"))
 LANDING_ROOT = ROOT / "landing"
-BRONZE = ROOT / "bronze"
-SILVER = ROOT / "silver"
-GOLD = ROOT / "gold"
+# Where bronze/silver/gold are WRITTEN. Default = ROOT. The live build (2026-11-29) sets
+# SKYSEA_OUT_ROOT=...\SkyAndSeaLive so it reads the same landing but never overwrites the frozen
+# gold that database `skysea` (the eval benchmark, 2026-09-22..10-25) was loaded from.
+OUT_ROOT = Path(os.environ.get("SKYSEA_OUT_ROOT", ROOT))
+BRONZE = OUT_ROOT / "bronze"
+SILVER = OUT_ROOT / "silver"
+GOLD = OUT_ROOT / "gold"
 
 LANDING_PI_ROOT = ROOT / "landing_pi"
 

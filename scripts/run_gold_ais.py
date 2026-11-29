@@ -8,8 +8,9 @@ from skysea.console import setup
 from skysea.config import (GOLD_AIS_ETA_ACCURACY, GOLD_AIS_FLEET_HOURLY, GOLD_AIS_PORT_CALLS,
                            GOLD_AIS_PORT_TRAFFIC, GOLD_PORTS, LANDING_UNLOCODE, SILVER_AIS_POSITIONS,
                            SILVER_AIS_SHIPS, SILVER_AIS_VOYAGES)
-from skysea.gold.ais import (N_BUCKETS, STOP_COLS, bucket, build_eta_accuracy, build_fleet_hourly,
-                             build_port_calls, build_port_traffic, build_ports, port_cells, port_weights)
+from skysea.gold.ais import (MERGE_GAP_HOURS, N_BUCKETS, STOP_COLS, bucket, build_eta_accuracy,
+                             build_fleet_hourly, build_port_calls, build_port_traffic, build_ports,
+                             collection_gaps, port_cells, port_weights)
 from skysea.io import scan, write_file
 
 setup()
@@ -35,10 +36,13 @@ t0 = time.time()
 cells = port_cells(ports)
 data_start, data_end = positions.select(pl.col("window_start").min().alias("first"),
                                        pl.col("window_start").max().alias("last")).collect().row(0)
+gaps = collection_gaps(positions.select(pl.col("window_start").unique()).collect(engine="streaming")["window_start"])
+print(f"  merge gap {MERGE_GAP_HOURS:g} h; collection gaps > 2 h: "
+      + ("; ".join(f"{a:%Y-%m-%d %H:%M} -> {b:%Y-%m-%d %H:%M}" for a, b in gaps) or "none"))
 parts = []
 for i in range(N_BUCKETS):
     part = positions.select(STOP_COLS).filter(bucket(i)).collect(engine="streaming")
-    parts.append(build_port_calls(part, cells, ships, data_start, data_end))
+    parts.append(build_port_calls(part, cells, ships, data_start, data_end, gaps))
     print(f"    bucket {i + 1}/{N_BUCKETS}: {part.height:>10,} positions -> {parts[-1].height:>7,} calls")
 calls = write(pl.concat(parts).sort("mmsi", "arrival"), GOLD_AIS_PORT_CALLS)
 print(f"  (port calls took {time.time() - t0:.0f}s)")

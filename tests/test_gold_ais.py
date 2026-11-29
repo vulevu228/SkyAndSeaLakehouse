@@ -43,3 +43,30 @@ def test_gap_of_31_minutes_breaks_a_stop():
     p = p.with_columns(pl.when(pl.int_range(pl.len()) >= 12).then(pl.col("window_start") + timedelta(minutes=26))
                        .otherwise(pl.col("window_start")).alias("window_start"))
     assert find_stops(p).height == 2
+
+
+def test_stop_ending_at_a_collection_gap_is_truncated():
+    # 2 h stopped, then NO data for 3 days (collector off), then 2 h stopped again
+    from skysea.gold.ais import collection_gaps
+    p = positions([0.1] * 48)
+    p = p.with_columns(pl.when(pl.int_range(pl.len()) >= 24).then(pl.col("window_start") + timedelta(days=3))
+                       .otherwise(pl.col("window_start")).alias("window_start"))
+    gaps = collection_gaps(p["window_start"])
+    assert len(gaps) == 1
+    # data_start/end far away, so only the gap can make them truncated
+    far = (datetime(2026, 9, 1, tzinfo=timezone.utc), datetime(2026, 12, 1, tzinfo=timezone.utc))
+    stops = find_stops(p, *far, gaps=gaps).sort("arrival")
+    assert stops.height == 2 and stops["is_truncated"].to_list() == [True, True]
+    assert find_stops(p, *far).sort("arrival")["is_truncated"].to_list() == [False, False]  # old behaviour
+
+
+def test_merge_gap_hours_comes_from_the_environment():
+    import importlib, os
+    import skysea.gold.ais as ais
+    os.environ["SKYSEA_MERGE_GAP_HOURS"] = "6"
+    try:
+        assert importlib.reload(ais).MERGE_GAP_HOURS == 6
+    finally:
+        del os.environ["SKYSEA_MERGE_GAP_HOURS"]
+        importlib.reload(ais)
+    assert ais.MERGE_GAP_HOURS == 2  # default = frozen skysea build

@@ -6,6 +6,7 @@ every load, so it can be dropped at any time (DROP DATABASE skysea) and re-made 
 Password: %APPDATA%\\postgresql\\pgpass.conf, same as the other trackers (libpq reads it).
 """
 import io
+import os
 import time
 from pathlib import Path
 
@@ -13,7 +14,8 @@ import polars as pl
 import psycopg
 
 CONN = {"host": "localhost", "port": 5432, "user": "postgres"}
-DBNAME = "skysea"
+# skysea = frozen eval benchmark (2026-09-22..10-25); the live build loads SKYSEA_PG_DB=skysea_live
+DBNAME = os.environ.get("SKYSEA_PG_DB", "skysea")
 SCHEMA = "gold"
 CHUNK_ROWS = 250_000  # COPY in slices so a 2.6M-row table never sits in memory as one CSV string
 

@@ -6,13 +6,20 @@ gold\\ais_port_traffic.parquet  calls and distinct ships per port and ship categ
 gold\\ais_eta_accuracy.parquet  announced ETA vs the actual arrival found in the port calls
 gold\\ais_fleet_hourly.parquet  ships seen / moving per hour and category (the series we forecast over gaps)
 """
+import os
+
 import polars as pl
 
 from skysea.silver.ais import haversine_km
 
 STOP_KNOTS = 0.5           # slower than this = not moving
 MOORED_DRIFT_KNOTS = 1.0   # a ship reporting moored/at anchor drifts up to ~1 kn on GPS noise: still stopped
-MERGE_GAP_HOURS = 2        # two stops at the same port less than 2 h apart = one port call (shifting berth, noise)
+# Two stops at the same port less than this apart = one port call (shifting berth, noise).
+# 2 h = the frozen `skysea` build. The live build uses 6 h (env SKYSEA_MERGE_GAP_HOURS=6): since the
+# collectors listen in 60 s windows (late Oct), stays get chopped into pieces; 2026-11-29 check:
+# ~2.4 calls per real visit, and merging calls < 6 h apart gave flat visits/day across periods.
+MERGE_GAP_HOURS = float(os.environ.get("SKYSEA_MERGE_GAP_HOURS", "2"))
+COLLECTION_GAP_HOURS = 2   # no window at all for this long = a collection gap (PC off, Azure stopped)
 MAX_GAP_MINUTES = 30       # a stop continues across up to 30 min of missing fixes (coverage holes)
 MIN_STOP_MINUTES = 60      # shorter calls (traffic, locks, pilot pick-up) are not port calls
 PORT_RADIUS_KM = 20        # stop centroid must be this close to a port's LOCODE point
@@ -62,7 +69,15 @@ def build_ports(csv_path: str) -> pl.DataFrame:
 # ---------------------------------------------------------------------------------------------
 # port calls: gaps-and-islands
 # ---------------------------------------------------------------------------------------------
-def find_stops(positions: pl.DataFrame, data_start=None, data_end=None) -> pl.DataFrame:
+def collection_gaps(windows: pl.Series) -> list[tuple]:
+    """(last window before, first window after) for every hole of > COLLECTION_GAP_HOURS between
+    consecutive collection windows of the WHOLE dataset (e.g. 2026-10-05 .. 10-22, Azure stopped)."""
+    w = pl.DataFrame({"w": windows}).unique().sort("w").with_columns(pl.col("w").shift(-1).alias("next"))
+    holes = w.filter((pl.col("next") - pl.col("w")).dt.total_seconds() > COLLECTION_GAP_HOURS * 3600)
+    return list(holes.select("w", "next").iter_rows())
+
+
+def find_stops(positions: pl.DataFrame, data_start=None, data_end=None, gaps=None) -> pl.DataFrame:
     """Gaps-and-islands: turn position rows into one row per continuous stop.
 
     1. is_stopped per row.
@@ -107,9 +122,16 @@ def find_stops(positions: pl.DataFrame, data_start=None, data_end=None) -> pl.Da
             pl.col("nav_status_label").drop_nulls().mode().first().alias("nav_status_label"),
         )
         # A stop that touches the first/last window may have started earlier or ended later
-        # than we can see: keep it, but say so (its duration is a lower bound).
-        .with_columns(((pl.col("arrival") <= pl.lit(data_start) + margin)
-                       | (pl.col("departure") >= pl.lit(data_end) - margin)).alias("is_truncated"))
+        # than we can see: keep it, but say so (its duration is a lower bound). Same for a stop
+        # that ends just before a collection gap or starts just after one (gaps = collection_gaps()).
+        .with_columns(pl.any_horizontal(
+            pl.col("arrival") <= pl.lit(data_start) + margin,
+            pl.col("departure") >= pl.lit(data_end) - margin,
+            *[(pl.col("departure") >= pl.lit(before) - margin) & (pl.col("departure") <= pl.lit(before))
+              for before, _ in (gaps or [])],
+            *[(pl.col("arrival") >= pl.lit(after)) & (pl.col("arrival") <= pl.lit(after) + margin)
+              for _, after in (gaps or [])],
+        ).alias("is_truncated"))
     )
 
 
@@ -189,8 +211,8 @@ def merge_stops(stops: pl.DataFrame) -> pl.DataFrame:
 
 
 def build_port_calls(positions: pl.DataFrame, cells: pl.DataFrame, ships: pl.DataFrame,
-                     data_start=None, data_end=None) -> pl.DataFrame:
-    calls = merge_stops(nearest_port(find_stops(positions, data_start, data_end), cells))
+                     data_start=None, data_end=None, gaps=None) -> pl.DataFrame:
+    calls = merge_stops(nearest_port(find_stops(positions, data_start, data_end, gaps), cells))
     return (
         calls.join(ships.select("mmsi", "ship_name", "ship_category", "length_m",
                                 pl.col("imo_valid").alias("is_seagoing")), on="mmsi", how="left")
