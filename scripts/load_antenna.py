@@ -20,6 +20,9 @@ from datetime import datetime, timezone
 
 import psycopg
 
+# ssh.exe is a console program: started from pythonw (Task Scheduler) it would flash its own terminal window
+NO_WINDOW = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
 DB = os.environ.get("SKYSEA_PG_DB", "skysea_live")
 PI = os.environ.get("SKYSEA_PI_HOST", "pi")
 SRC = "/mnt/ssd/sdr/test"
@@ -84,7 +87,8 @@ def pull(fname: str, since: str | None) -> list[dict]:
     cond = f'NR==1 || substr($1,2,20) > "{since}"' if since else "1"
     out = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "-o", "BatchMode=yes", PI,
                           f"awk -F, '{cond}' {SRC}/{fname}"],
-                         capture_output=True, text=True, timeout=120, check=True).stdout
+                         capture_output=True, text=True, timeout=120, check=True,
+                         creationflags=NO_WINDOW).stdout
     return list(csv.DictReader(io.StringIO(out)))
 
 
@@ -118,7 +122,8 @@ def pull_totals(since: str | None) -> list[dict]:
     cond = f'NR==1 || $1 > "{since}"' if since else "1"
     out = subprocess.run(["ssh", "-o", "ConnectTimeout=15", "-o", "BatchMode=yes", PI,
                           f"awk -F, '{cond}' {SRC}/ais_totals.csv"],
-                         capture_output=True, text=True, timeout=120, check=True).stdout
+                         capture_output=True, text=True, timeout=120, check=True,
+                         creationflags=NO_WINDOW).stdout
     return list(csv.DictReader(io.StringIO(out)))
 
 
