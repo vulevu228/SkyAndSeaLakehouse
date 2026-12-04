@@ -149,3 +149,30 @@ LEFT JOIN (SELECT day, arrivals, departures FROM gold.opensky_airport_traffic
            WHERE airport = 'EDDH' AND is_jet_speed) air USING (day)
 LEFT JOIN (SELECT day, sum(arrivals) AS arrivals, sum(ships) AS ships FROM bi.port_calls_daily
            WHERE locode = 'DEHAM' GROUP BY day) sea USING (day);
+
+-- Seaport ranking from AISHub (second AIS source since 2026-12-04, all AISHub member stations): same rules as
+-- bi.port_ranking (seagoing = valid IMO). Only created once gold.aishub_port_calls exists, so this file still
+-- runs on databases without AISHub (frozen skysea, a fresh build). AISHub terms: summaries only, credit
+-- "Data: AISHub contributors" (https://www.aishub.net); never pass raw positions on.
+DO $aishub$
+BEGIN
+    IF to_regclass('gold.aishub_port_calls') IS NOT NULL THEN
+        EXECUTE $v$
+        CREATE OR REPLACE VIEW bi.aishub_port_ranking AS
+        WITH t AS (
+            SELECT c.locode, count(*) AS calls, count(DISTINCT c.mmsi) AS ships,
+                   round(percentile_cont(0.5) WITHIN GROUP (ORDER BY c.duration_h)
+                         FILTER (WHERE NOT c.is_truncated)::numeric, 1) AS median_stay_h,
+                   min(c.arrival)::date AS first_day, max(c.arrival)::date AS last_day
+            FROM gold.aishub_port_calls c WHERE c.is_seagoing
+            GROUP BY c.locode
+        )
+        SELECT t.*, p.port_name, p.country, p.port_lat, p.port_lon,
+               rank() OVER (ORDER BY t.ships DESC)                          AS world_rank,
+               rank() OVER (PARTITION BY p.country ORDER BY t.ships DESC)   AS country_rank
+        FROM t JOIN gold.ports p USING (locode)
+        $v$;
+        EXECUTE $c$COMMENT ON VIEW bi.aishub_port_ranking IS 'One row per port from the SECOND AIS source AISHub (since 2026-12-04, all AISHub member stations, much wider than AISStream): SEAGOING port calls, distinct ships, median stay in HOURS (truncated calls excluded). Compare with bi.port_ranking (AISStream). Credit: Data: AISHub contributors.'$c$;
+    END IF;
+END
+$aishub$;

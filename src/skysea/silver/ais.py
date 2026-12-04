@@ -65,6 +65,32 @@ def read_reference(name: str) -> pl.DataFrame:
 
 
 # ---------------------------------------------------------------------------------------------
+# AISHub (second source, 2026-12-04): its bronze columns -> the AISStream bronze columns, so every
+# step below runs unchanged. AISHub sends one row per NEW report: window_start = the report time.
+# ---------------------------------------------------------------------------------------------
+def hub_positions_as_ais(bronze: pl.LazyFrame) -> pl.LazyFrame:
+    return bronze.with_columns(
+        pl.col("report_time").alias("window_start"),
+        pl.col("report_time").alias("received_at"),
+        pl.lit("").alias("ship_name"),            # AISHub positions carry no name (it is in the static rows)
+        pl.lit("").alias("ais_class"),
+        pl.lit("1").alias("reports_in_window"),
+    )
+
+
+def hub_static_as_ais(bronze: pl.LazyFrame) -> pl.LazyFrame:
+    """AISHub ETA is text 'MM-DD HH:MM' (empty = not available) -> the four AIS ETA fields."""
+    eta = pl.col("eta").fill_null("")
+    part = lambda a, n: pl.when(eta.str.len_chars() == 11).then(eta.str.slice(a, n)).otherwise(pl.lit(""))  # noqa: E731
+    return bronze.with_columns(
+        pl.col("fetched_at").alias("window_start"),
+        pl.col("report_time").alias("received_at"),
+        part(0, 2).alias("eta_month"), part(3, 2).alias("eta_day"),
+        part(6, 2).alias("eta_hour"), part(9, 2).alias("eta_minute"),
+    )
+
+
+# ---------------------------------------------------------------------------------------------
 # positions
 # ---------------------------------------------------------------------------------------------
 def type_positions(bronze: pl.LazyFrame) -> pl.LazyFrame:

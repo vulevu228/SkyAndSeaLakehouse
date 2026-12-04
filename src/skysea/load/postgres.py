@@ -41,6 +41,11 @@ KEYS = {
     "ais_port_traffic": {"idx": [["locode"]]},
     "ais_eta_accuracy": {"idx": [["call_id"]]},
     "ais_fleet_hourly": {"pk": ["hour", "ship_category"]},
+    # second AIS source (SKYSEA_AIS_SOURCE=aishub, since 2026-12-04)
+    "aishub_ports": {"pk": ["locode"]},
+    "aishub_port_calls": {"pk": ["call_id"], "idx": [["arrival"], ["locode"], ["mmsi"]]},
+    "aishub_port_traffic": {"idx": [["locode"]]},
+    "aishub_eta_accuracy": {"idx": [["call_id"]]},
 }
 
 

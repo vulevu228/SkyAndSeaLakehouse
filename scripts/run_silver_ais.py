@@ -9,14 +9,20 @@ import time
 import polars as pl
 
 from skysea.console import setup
-from skysea.config import (BRONZE_AIS_POSITIONS, BRONZE_AIS_STATIC, SILVER_AIS_POSITIONS,
+from skysea.config import (AIS_SOURCE, BRONZE_AIS_POSITIONS, BRONZE_AIS_STATIC, SILVER_AIS_POSITIONS,
                            SILVER_AIS_REJECTED, SILVER_AIS_SHIPS, SILVER_AIS_VOYAGES)
 from skysea.io import replace_table, scan, write_day, write_file
 from skysea.silver import incremental as inc
 from skysea.silver.ais import (CARRY_COLS, build_positions_day, build_ships, build_voyage_reports,
-                               read_reference, type_static)
+                               hub_positions_as_ais, hub_static_as_ais, read_reference, type_static)
 
 setup()
+if AIS_SOURCE == "aishub" and not BRONZE_AIS_POSITIONS.exists():
+    print("silver aishub: no AISHub bronze yet (first finished day not copied to the PC) - nothing to do")
+    sys.exit(0)
+# SKYSEA_AIS_SOURCE=aishub: AISHub columns -> AISStream columns first, then everything runs unchanged
+as_ais_pos = hub_positions_as_ais if AIS_SOURCE == "aishub" else (lambda lf: lf)
+as_ais_static = hub_static_as_ais if AIS_SOURCE == "aishub" else (lambda lf: lf)
 nav = read_reference("ais_nav_status.csv").with_columns(pl.col("nav_status").cast(pl.Int16))
 counts = {"bronze": 0, "good": 0, "rejected": 0, "dups": 0}
 rejected_days = []
@@ -29,7 +35,7 @@ def build(target):
     carry = state["carry"]  # each ship's last fix so far, handed from one day to the next
     for day in days:
         t0 = time.time()
-        bronze_day = pl.scan_parquet(BRONZE_AIS_POSITIONS / f"file_date={day}" / "data.parquet").with_columns(
+        bronze_day = as_ais_pos(pl.scan_parquet(BRONZE_AIS_POSITIONS / f"file_date={day}" / "data.parquet")).with_columns(
             pl.lit(day).str.to_date().alias("file_date"))
         good, rejected, dups, carry = build_positions_day(bronze_day, carry, nav)
         counts["bronze"] += good.height + rejected.height + dups
@@ -58,7 +64,7 @@ print(f"  positions done in {time.time() - t0:.0f}s")
 t0 = time.time()
 # 1/8 of the ships at a time (both tables are per MMSI): all 20M static rows at once = 3.4 GB+ RAM.
 in_bucket = lambda i: pl.col("mmsi").hash(seed=42) % 8 == i  # noqa: E731
-static = lambda i: type_static(scan(BRONZE_AIS_STATIC)).filter(in_bucket(i))  # noqa: E731
+static = lambda i: type_static(as_ais_static(scan(BRONZE_AIS_STATIC))).filter(in_bucket(i))  # noqa: E731
 ships = write_file(pl.concat([build_ships(static(i)).collect() for i in range(8)]).sort("mmsi"), SILVER_AIS_SHIPS)
 voyages = write_file(pl.concat([build_voyage_reports(static(i)).collect() for i in range(8)])
                      .sort("mmsi", "first_reported", "destination", "eta", nulls_last=True), SILVER_AIS_VOYAGES)

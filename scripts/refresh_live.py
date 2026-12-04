@@ -11,6 +11,10 @@ everything (after a code change in silver/gold).
 
 Nothing new: if the last good run saw the same bronze days, it stops after bronze (--force to rerun).
 Waits up to 30 min for SkySeaPullFromPi (the Pi -> PC copy) if that is still running.
+
+AISHub (second AIS source, 2026-12-04): the same AIS scripts run again with SKYSEA_AIS_SOURCE=aishub into
+their own aishub_* tables. Those steps are OPTIONAL: a failure is logged and recorded in the status file
+("aishub"), the remaining AISHub steps are skipped, and the AISStream/OpenSky build carries on unchanged.
 Log: C:\Users\emira\Data\SkyAndSeaLive_refresh.log   Status: ...\SkyAndSeaLive_refresh_status.json
 """
 import json
@@ -43,14 +47,20 @@ assert GOLD.parent == LIVE_ROOT and LIVE_ROOT != ROOT, "refusing to run: would w
 
 FULL, FORCE = "--full" in sys.argv, "--force" in sys.argv
 INC = [] if FULL else ["--incremental"]
+HUB = dict(ENV, SKYSEA_AIS_SOURCE="aishub")
+LAST_BRONZE = "bronze aishub"
+# (name, script, args, env, optional) - optional = AISHub: never stops the main build
 STEPS = [
-    ("bronze ais", "run_bronze_ais.py", []),
-    ("bronze opensky", "run_bronze_opensky.py", []),   # both bronze first: then we know if anything is new
-    ("silver ais", "run_silver_ais.py", INC),
-    ("gold ais", "run_gold_ais.py", INC),
-    ("silver opensky", "run_silver_opensky.py", INC),
-    ("gold opensky", "run_gold_opensky.py", []),        # full every time: ~1.5 min
-    ("postgres", "run_load_postgres.py", INC),
+    ("bronze ais", "run_bronze_ais.py", [], ENV, False),
+    ("bronze opensky", "run_bronze_opensky.py", [], ENV, False),
+    ("bronze aishub", "run_bronze_ais.py", [], HUB, True),   # all bronze first: then we know if anything is new
+    ("silver ais", "run_silver_ais.py", INC, ENV, False),
+    ("gold ais", "run_gold_ais.py", INC, ENV, False),
+    ("silver aishub", "run_silver_ais.py", INC, HUB, True),
+    ("gold aishub", "run_gold_ais.py", INC, HUB, True),
+    ("silver opensky", "run_silver_opensky.py", INC, ENV, False),
+    ("gold opensky", "run_gold_opensky.py", [], ENV, False),        # full every time: ~1.5 min
+    ("postgres", "run_load_postgres.py", INC, ENV, False),         # loads every gold/*.parquet, aishub_* too
 ]
 
 
@@ -68,7 +78,8 @@ def pull_running() -> bool:
 
 
 def bronze_fingerprint() -> dict:
-    return {"ais": sorted(loaded_days(BRONZE_AIS_POSITIONS)), "opensky": sorted(loaded_days(BRONZE_OPENSKY_STATES))}
+    return {"ais": sorted(loaded_days(BRONZE_AIS_POSITIONS)), "opensky": sorted(loaded_days(BRONZE_OPENSKY_STATES)),
+            "aishub": sorted(loaded_days(BRONZE_AIS_POSITIONS.parent / "aishub_positions"))}
 
 
 def apply_bi_comments() -> str:
@@ -105,30 +116,37 @@ def main() -> int:
     t_all = time.time()
     log(f"=== refresh start ({'FULL' if FULL else 'incremental'})")
     timings = {}
-    for name, script, args in STEPS:
+    hub = "ok"
+    for name, script, args, env, optional in STEPS:
+        if optional and hub != "ok":
+            log(f"{name:<15} skipped (an earlier AISHub step failed)")
+            continue
         t0 = time.time()
-        r = subprocess.run([sys.executable, str(REPO / "scripts" / script), *args], cwd=REPO, env=ENV,
+        r = subprocess.run([sys.executable, str(REPO / "scripts" / script), *args], cwd=REPO, env=env,
                            capture_output=True, text=True, encoding="utf-8", errors="replace",
                            creationflags=BELOW_NORMAL)
         timings[name] = round(time.time() - t0)
         with LOG.open("a", encoding="utf-8") as f:
             f.write(r.stdout[-6000:] + (r.stderr[-3000:] if r.returncode else ""))
-        log(f"{name:<15} {'OK' if r.returncode == 0 else f'FAILED (exit {r.returncode})'}  {timings[name]} s")
-        if name == "bronze opensky" and r.returncode == 0:
+        log(f"{name:<15} {'OK' if r.returncode == 0 else f'FAILED (exit {r.returncode})'}"
+            f"{' (optional, main build continues)' if r.returncode and optional else ''}  {timings[name]} s")
+        if optional and r.returncode:
+            hub = f"failed at {name} (exit {r.returncode})"
+        if name == LAST_BRONZE:
             fp = bronze_fingerprint()
             if not FORCE and fp == status.get("bronze_days") and status.get("ok"):
                 log("no new bronze day since the last good run: nothing to do")
                 return 0
-        if r.returncode:
+        if r.returncode and not optional:
             STATUS.write_text(json.dumps({**status, "ok": False, "failed_step": name, "at": datetime.now(timezone.utc)
-                                          .isoformat(), "timings_s": timings}, indent=1), encoding="utf-8")
+                                          .isoformat(), "timings_s": timings, "aishub": hub}, indent=1), encoding="utf-8")
             return r.returncode
     note = apply_bi_comments()
     log(f"bi comments: {note}")
     total = round(time.time() - t_all)
     STATUS.write_text(json.dumps({"ok": not note.startswith("WARNING"), "at": datetime.now(timezone.utc).isoformat(),
                                   "mode": "full" if FULL else "incremental", "total_s": total, "timings_s": timings,
-                                  "bi_comments": note, "bronze_days": fp}, indent=1), encoding="utf-8")
+                                  "bi_comments": note, "bronze_days": fp, "aishub": hub}, indent=1), encoding="utf-8")
     log(f"=== refresh done in {total} s")
     return 0
 

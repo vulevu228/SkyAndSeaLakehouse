@@ -12,15 +12,19 @@ from datetime import datetime
 import polars as pl
 
 from skysea.console import setup
-from skysea.config import (GOLD, GOLD_AIS_ETA_ACCURACY, GOLD_AIS_FLEET_HOURLY, GOLD_AIS_PORT_CALLS,
-                           GOLD_AIS_PORT_TRAFFIC, GOLD_PORTS, LANDING_UNLOCODE, SILVER_AIS_POSITIONS,
-                           SILVER_AIS_SHIPS, SILVER_AIS_VOYAGES)
+from skysea.config import (GOLD_AIS_ETA_ACCURACY, GOLD_AIS_FLEET_HOURLY, GOLD_AIS_PORT_CALLS,
+                           GOLD_AIS_PORT_TRAFFIC, GOLD_AIS_STATE, GOLD_PORTS, LANDING_UNLOCODE,
+                           SILVER_AIS_POSITIONS, SILVER_AIS_SHIPS, SILVER_AIS_VOYAGES)
 from skysea.gold.ais import (MERGE_GAP_HOURS, N_BUCKETS, STOP_COLS, bucket, build_eta_accuracy,
                              build_fleet_hourly, build_port_calls, build_port_traffic, build_ports,
                              collection_gaps, port_cells, port_weights, update_port_calls)
 from skysea.io import loaded_days, scan, write_file
 
 setup()
+from skysea.config import AIS_SOURCE  # noqa: E402
+if AIS_SOURCE == "aishub" and not SILVER_AIS_POSITIONS.exists():
+    print("gold aishub: no AISHub silver yet - nothing to do")
+    sys.exit(0)
 
 
 def write(df, path):
@@ -46,7 +50,7 @@ data_start, data_end = positions.select(pl.col("window_start").min().alias("firs
 gaps = collection_gaps(positions.select(pl.col("window_start").unique()).collect(engine="streaming")["window_start"])
 print(f"  merge gap {MERGE_GAP_HOURS:g} h; collection gaps > 2 h: "
       + ("; ".join(f"{a:%Y-%m-%d %H:%M} -> {b:%Y-%m-%d %H:%M}" for a, b in gaps) or "none"))
-STATE = GOLD / "_state" / "port_calls.json"
+STATE = GOLD_AIS_STATE   # aishub has its own state file (config.py)
 days = sorted(loaded_days(SILVER_AIS_POSITIONS))
 settings = {"merge_gap_hours": MERGE_GAP_HOURS, "numbering": "dense-v1"}
 state = json.loads(STATE.read_text(encoding="utf-8")) if STATE.exists() else None
@@ -85,7 +89,8 @@ STATE.write_text(json.dumps({"settings": settings, "silver_days": days, "data_en
 print(f"  (port calls took {time.time() - t0:.0f}s)")
 traffic = write(build_port_traffic(calls), GOLD_AIS_PORT_TRAFFIC)
 eta = write(build_eta_accuracy(reports, calls, ports), GOLD_AIS_ETA_ACCURACY)
-fleet = write(build_fleet_hourly(positions, ships), GOLD_AIS_FLEET_HOURLY)
+if GOLD_AIS_FLEET_HOURLY is not None:   # None for AISHub (config.py)
+    fleet = write(build_fleet_hourly(positions, ships), GOLD_AIS_FLEET_HOURLY)
 
 print("\nport calls: at a port or not / seagoing (valid IMO) or not")
 print(calls.group_by(pl.col("locode").is_not_null().alias("at_port"), "is_seagoing").agg(
@@ -111,6 +116,8 @@ print(eta.filter(pl.col("is_seagoing") & ~pl.col("is_stale_eta"))
                             ((pl.col("error_h").abs() <= 2).mean() * 100).round(0).alias("pct_within_2h"))
       .sort("lead"))
 
+if GOLD_AIS_FLEET_HOURLY is None:
+    sys.exit(0)
 print("fleet: distinct ships seen per hour (all categories), min / median / max")
 print(fleet.group_by("hour").agg(pl.col("ships").sum()).select(
     pl.col("ships").min().alias("min"), pl.col("ships").median().alias("median"), pl.col("ships").max().alias("max")))

@@ -47,6 +47,30 @@ GOLD_AIS_PORT_CALLS = GOLD / "ais_port_calls.parquet"
 GOLD_AIS_PORT_TRAFFIC = GOLD / "ais_port_traffic.parquet"
 GOLD_AIS_ETA_ACCURACY = GOLD / "ais_eta_accuracy.parquet"
 GOLD_AIS_FLEET_HOURLY = GOLD / "ais_fleet_hourly.parquet"
+GOLD_AIS_STATE = GOLD / "_state" / "port_calls.json"
+
+# --- second AIS source: AISHub (2026-12-04) ---
+# SKYSEA_AIS_SOURCE=aishub points the SAME AIS scripts (bronze/silver/gold) at their own aishub_* tables, so
+# the AISStream tables and numbers are never touched. Landing: the Pi's skysea-aishub collector, copied to
+# landing_pi\aishub by SkySeaPullFromPi. AISHub terms: never pass raw positions on; summaries with
+# "Data: AISHub contributors" + link only.
+AIS_SOURCE = os.environ.get("SKYSEA_AIS_SOURCE", "aisstream")
+if AIS_SOURCE == "aishub":
+    LANDING_AIS_DIRS = [Path(os.environ.get("SKYSEA_AISHUB_LANDING", LANDING_PI_ROOT / "aishub"))]
+    BRONZE_AIS_POSITIONS = BRONZE / "aishub_positions"
+    BRONZE_AIS_STATIC = BRONZE / "aishub_static"
+    SILVER_AIS_POSITIONS = SILVER / "aishub_positions"
+    SILVER_AIS_REJECTED = SILVER / "aishub_positions_rejected.parquet"
+    SILVER_AIS_SHIPS = SILVER / "aishub_ships.parquet"
+    SILVER_AIS_VOYAGES = SILVER / "aishub_voyage_reports.parquet"
+    GOLD_PORTS = GOLD / "aishub_ports.parquet"
+    GOLD_AIS_PORT_CALLS = GOLD / "aishub_port_calls.parquet"
+    GOLD_AIS_PORT_TRAFFIC = GOLD / "aishub_port_traffic.parquet"
+    GOLD_AIS_ETA_ACCURACY = GOLD / "aishub_eta_accuracy.parquet"
+    GOLD_AIS_FLEET_HOURLY = None   # not built for AISHub (~10M positions/day: too heavy for the 16 GB PC)
+    GOLD_AIS_STATE = GOLD / "_state" / "aishub_port_calls.json"
+elif AIS_SOURCE != "aisstream":
+    raise ValueError(f"SKYSEA_AIS_SOURCE must be aisstream or aishub, not {AIS_SOURCE!r}")
 
 # --- OpenSky (lesson 3) ---
 LANDING_AIRPORTS = LANDING_ROOT / "reference" / "airports.csv"   # OurAirports, public domain
